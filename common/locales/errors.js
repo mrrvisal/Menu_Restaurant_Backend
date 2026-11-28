@@ -55,6 +55,18 @@ const messages = {
     en: "This service is not configured or is temporarily unavailable.",
     km: "សេវានេះមិនទាន់បានកំណត់រចនាសម្ព័ន្ធ ឬមិនអាចប្រើបានបណ្ដោះអាសន្ន។",
   },
+  BAKONG_PAYMENT_UNAVAILABLE: {
+    en: "Bakong could not verify this payment yet. We’ll retry automatically. If this continues, check the Bakong API token and API URL.",
+    km: "Bakong មិនទាន់អាចផ្ទៀងផ្ទាត់ការទូទាត់នេះបានទេ។ យើងនឹងព្យាយាមម្ដងទៀតដោយស្វ័យប្រវត្តិ។ ប្រសិនបើបញ្ហានៅតែបន្ត សូមពិនិត្យថូខិន API និង URL របស់ Bakong។",
+  },
+  BAKONG_TOKEN_REJECTED: {
+    en: "Bakong rejected the API token. Check that BAKONG_TOKEN is a valid developer token, then restart the backend.",
+    km: "Bakong បានបដិសេធថូខិន API។ សូមពិនិត្យថា BAKONG_TOKEN ជាថូខិនអ្នកអភិវឌ្ឍន៍ត្រឹមត្រូវ ហើយចាប់ផ្ដើម backend ឡើងវិញ។",
+  },
+  BAKONG_API_URL_INVALID: {
+    en: "Bakong API endpoint was not found. Check BAKONG_API_URL and restart the backend.",
+    km: "រកមិនឃើញ API endpoint របស់ Bakong ទេ។ សូមពិនិត្យ BAKONG_API_URL ហើយចាប់ផ្ដើម backend ឡើងវិញ។",
+  },
   INTERNAL_SERVER_ERROR: {
     en: "An unexpected server error occurred.",
     km: "មានបញ្ហាមិនរំពឹងទុកនៅម៉ាស៊ីនមេ។",

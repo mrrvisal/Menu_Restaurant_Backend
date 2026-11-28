@@ -27,6 +27,8 @@ router.use(require("../orders/orders.routes"));
 router.use(require("../calls/calls.routes"));
 router.use(require("../designs/designs.routes"));
 router.use(require("../telegram/telegram.routes"));
+router.use(require("../subscriptions/subscriptions.routes"));
+
 
 // ─── PUBLIC ROUTES ─────────────────────────────────────────
 // Restaurant discovery
