@@ -21,6 +21,7 @@ const {
 const apiRoutes = require("./routes");
 const shareCardRoutes = require("./modules/share/share.routes");
 const { getBot, configureWebhook } = require("./modules/telegram/telegramBot.service");
+const { startSubscriptionReconciler } = require("./modules/subscriptions/subscriptions.reconciler");
 const {
   errorHandler,
   normalizeErrorResponses,
@@ -159,6 +160,7 @@ process.once("SIGTERM", () => stopBot("SIGTERM"));
 // Start server
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
+  startSubscriptionReconciler();
 
   if (!bot) return;
   if (TELEGRAM_MODE === "webhook") {

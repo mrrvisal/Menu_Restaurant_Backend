@@ -56,7 +56,7 @@ exports.getAll = async (req, res) => {
       sql += " AND f.name LIKE ?";
       params.push(`%${search}%`);
     }
-    sql += " ORDER BY f.id ASC";
+    sql += " ORDER BY f.sort_order ASC, f.id ASC";
 
     const [rows] = await db.query(sql, params);
     const result = rows.map((f) => ({
@@ -66,6 +66,7 @@ exports.getAll = async (req, res) => {
       price: f.price,
       category: f.category,
       category_name: f.category_name,
+      sort_order: f.sort_order,
       img: f.img,
       img_url: f.img,
       img_file_id: f.img_file_id,
@@ -135,6 +136,12 @@ exports.create = async (req, res) => {
       menuId = defMenu.length ? defMenu[0].id : null;
     }
 
+    const [position] = await db.query(
+      `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order
+       FROM foods WHERE restaurant_id = ? AND menu_id <=> ?`,
+      [restaurantId, menuId],
+    );
+
     let img = null,
       imgFileId = null;
     if (req.file) {
@@ -158,7 +165,7 @@ exports.create = async (req, res) => {
     }
 
     const [result] = await db.query(
-      "INSERT INTO foods (restaurant_id, menu_id, name, price, category, img, img_file_id, status) VALUES (?,?,?,?,?,?,?,?)",
+      "INSERT INTO foods (restaurant_id, menu_id, name, price, category, img, img_file_id, status, sort_order) VALUES (?,?,?,?,?,?,?,?,?)",
       [
         restaurantId,
         menuId,
@@ -168,6 +175,7 @@ exports.create = async (req, res) => {
         img,
         imgFileId,
         status || "available",
+        position[0].next_order,
       ],
     );
 
@@ -253,6 +261,115 @@ exports.toggleStatus = async (req, res) => {
     res.json({ id: parseInt(req.params.id), status: newStatus });
   } catch (err) {
     res.status(500).json({ error: "Server error" });
+  }
+};
+
+// PUT /api/foods/reorder
+exports.reorder = async (req, res) => {
+  const restaurantId = Number(req.body.restaurant_id);
+  const menuId =
+    req.body.menu_id === null || req.body.menu_id === ""
+      ? null
+      : Number(req.body.menu_id);
+  const categoryId =
+    req.body.category_id === null || req.body.category_id === ""
+      ? null
+      : Number(req.body.category_id);
+  const foodIds = req.body.food_ids;
+
+  if (
+    !Number.isInteger(restaurantId) ||
+    restaurantId < 1 ||
+    (menuId !== null && (!Number.isInteger(menuId) || menuId < 1)) ||
+    (categoryId !== null &&
+      (!Number.isInteger(categoryId) || categoryId < 1)) ||
+    !Array.isArray(foodIds) ||
+    foodIds.length === 0 ||
+    foodIds.some((id) => !Number.isInteger(Number(id)) || Number(id) < 1) ||
+    new Set(foodIds.map(Number)).size !== foodIds.length
+  ) {
+    return res.status(400).json({ error: "Invalid food order" });
+  }
+
+  const normalizedIds = foodIds.map(Number);
+  let connection;
+  try {
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    const [owned] = await connection.query(
+      "SELECT id FROM restaurants WHERE id = ? AND owner_id = ? FOR UPDATE",
+      [restaurantId, req.user.id],
+    );
+    if (!owned.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: "Restaurant not found or not owned by you" });
+    }
+
+    if (categoryId !== null) {
+      const [categories] = await connection.query(
+        "SELECT id FROM categories WHERE id = ? AND restaurant_id = ? AND menu_id <=> ? FOR UPDATE",
+        [categoryId, restaurantId, menuId],
+      );
+      if (!categories.length) {
+        await connection.rollback();
+        return res.status(404).json({ error: "Category not found in this menu" });
+      }
+    }
+
+    const [foods] = await connection.query(
+      `SELECT f.id, f.category
+       FROM foods f
+       WHERE f.restaurant_id = ? AND f.menu_id <=> ?
+       ORDER BY f.sort_order ASC, f.id ASC
+       FOR UPDATE`,
+      [restaurantId, menuId],
+    );
+    const reorderableFoods =
+      categoryId === null
+        ? foods
+        : foods.filter((food) => Number(food.category) === categoryId);
+    const requestedIds = new Set(normalizedIds);
+    if (
+      reorderableFoods.length !== normalizedIds.length ||
+      reorderableFoods.some((food) => !requestedIds.has(Number(food.id)))
+    ) {
+      await connection.rollback();
+      return res.status(409).json({ error: "Food list has changed; reload and try again" });
+    }
+
+    let orderedIds = normalizedIds;
+    if (categoryId !== null) {
+      const requestedOrder = [...normalizedIds];
+      orderedIds = foods.map((food) =>
+        Number(food.category) === categoryId
+          ? requestedOrder.shift()
+          : Number(food.id),
+      );
+    }
+
+    const cases = orderedIds.map(() => "WHEN ? THEN ?").join(" ");
+    const values = orderedIds.flatMap((id, sortOrder) => [id, sortOrder]);
+    await connection.query(
+      `UPDATE foods
+       SET sort_order = CASE id ${cases} ELSE sort_order END
+       WHERE restaurant_id = ? AND menu_id <=> ?`,
+      [...values, restaurantId, menuId],
+    );
+    await connection.commit();
+    res.json({ success: true, food_ids: orderedIds });
+  } catch (err) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error("Food reorder rollback error:", rollbackError);
+      }
+    }
+    console.error("Food reorder error:", err);
+    res.status(500).json({ error: "Server error" });
+  } finally {
+    if (connection) connection.release();
   }
 };
 
@@ -363,16 +480,21 @@ exports.bulkTransfer = async (req, res) => {
     const copied = [];
     for (const food of sourceFoods) {
       const categoryId = await destinationCategory(food.category_name);
+      const [position] = await db.query(
+        `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order
+         FROM foods WHERE restaurant_id = ? AND menu_id <=> ?`,
+        [targetRestaurantId, targetMenuId],
+      );
       if (action === "copy") {
         const [result] = await db.query(
-          "INSERT INTO foods (restaurant_id, menu_id, name, price, category, img, img_file_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          [targetRestaurantId, targetMenuId, food.name, food.price, categoryId, food.img, food.img_file_id, food.status || "available"],
+          "INSERT INTO foods (restaurant_id, menu_id, name, price, category, img, img_file_id, status, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [targetRestaurantId, targetMenuId, food.name, food.price, categoryId, food.img, food.img_file_id, food.status || "available", position[0].next_order],
         );
         copied.push(result.insertId);
       } else {
         await db.query(
-          "UPDATE foods SET restaurant_id = ?, menu_id = ?, category = ? WHERE id = ?",
-          [targetRestaurantId, targetMenuId, categoryId, food.id],
+          "UPDATE foods SET restaurant_id = ?, menu_id = ?, category = ?, sort_order = ? WHERE id = ?",
+          [targetRestaurantId, targetMenuId, categoryId, position[0].next_order, food.id],
         );
       }
     }

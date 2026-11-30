@@ -28,14 +28,14 @@ exports.getAll = async (req, res) => {
 
     const { menu_id } = req.query;
     let sql =
-      "SELECT id, restaurant_id, menu_id, name FROM categories WHERE restaurant_id = ?";
+      "SELECT id, restaurant_id, menu_id, name, sort_order FROM categories WHERE restaurant_id = ?";
     const params = [restaurantId];
 
     if (menu_id) {
       sql += " AND menu_id = ?";
       params.push(menu_id);
     }
-    sql += " ORDER BY id ASC";
+    sql += " ORDER BY sort_order ASC, id ASC";
 
     let [rows] = await db.query(sql, params);
 
@@ -58,6 +58,7 @@ exports.getAll = async (req, res) => {
       menu_id: cat.menu_id,
       label_km: cat.name,
       label: cat.name,
+      sort_order: cat.sort_order,
     }));
 
     res.json(result);
@@ -135,9 +136,13 @@ exports.create = async (req, res) => {
         code: "DUPLICATE_CATEGORY",
       });
 
+    const [position] = await db.query(
+      "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM categories WHERE restaurant_id = ?",
+      [restaurantId],
+    );
     const [result] = await db.query(
-      "INSERT INTO categories (restaurant_id, menu_id, name) VALUES (?, ?, ?)",
-      [restaurantId, menuId, name],
+      "INSERT INTO categories (restaurant_id, menu_id, name, sort_order) VALUES (?, ?, ?, ?)",
+      [restaurantId, menuId, name, position[0].next_order],
     );
 
     const [newCat] = await db.query("SELECT * FROM categories WHERE id = ?", [
@@ -150,6 +155,7 @@ exports.create = async (req, res) => {
       menu_id: newCat[0].menu_id,
       label_km: newCat[0].name,
       label: newCat[0].name,
+      sort_order: newCat[0].sort_order,
       name: newCat[0].name,
     });
   } catch (err) {
@@ -203,10 +209,96 @@ exports.update = async (req, res) => {
       menu_id: updated[0].menu_id,
       label_km: updated[0].name,
       label: updated[0].name,
+      sort_order: updated[0].sort_order,
       name: updated[0].name,
     });
   } catch (err) {
     res.status(500).json({ error: "Server error" });
+  }
+};
+
+// PUT /api/categories/reorder
+exports.reorder = async (req, res) => {
+  const restaurantId = Number(req.body.restaurant_id);
+  const menuId =
+    req.body.menu_id === null || req.body.menu_id === ""
+      ? null
+      : Number(req.body.menu_id);
+  const categoryIds = req.body.category_ids;
+
+  if (
+    !Number.isInteger(restaurantId) ||
+    restaurantId < 1 ||
+    (menuId !== null && (!Number.isInteger(menuId) || menuId < 1)) ||
+    !Array.isArray(categoryIds) ||
+    categoryIds.length === 0 ||
+    categoryIds.some((id) => !Number.isInteger(Number(id)) || Number(id) < 1) ||
+    new Set(categoryIds.map(Number)).size !== categoryIds.length
+  ) {
+    return res.status(400).json({ error: "Invalid category order" });
+  }
+
+  const normalizedIds = categoryIds.map(Number);
+  let connection;
+  try {
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    const [owned] = await connection.query(
+      "SELECT id FROM restaurants WHERE id = ? AND owner_id = ? FOR UPDATE",
+      [restaurantId, req.user.id],
+    );
+    if (!owned.length) {
+      await connection.rollback();
+      return res
+        .status(404)
+        .json({ error: "Restaurant not found or not owned by you" });
+    }
+
+    const [categories] = await connection.query(
+      "SELECT id, menu_id FROM categories WHERE restaurant_id = ? ORDER BY sort_order ASC, id ASC FOR UPDATE",
+      [restaurantId],
+    );
+    const menuCategories = categories.filter(
+      (category) =>
+        (category.menu_id === null ? null : Number(category.menu_id)) === menuId,
+    );
+    const requestedIds = new Set(normalizedIds);
+    if (
+      menuCategories.length !== normalizedIds.length ||
+      menuCategories.some((category) => !requestedIds.has(Number(category.id)))
+    ) {
+      await connection.rollback();
+      return res.status(400).json({ error: "Category list has changed" });
+    }
+
+    let nextRequestedId = 0;
+    const orderedIds = categories.map((category) =>
+      (category.menu_id === null ? null : Number(category.menu_id)) === menuId
+        ? normalizedIds[nextRequestedId++]
+        : Number(category.id),
+    );
+    const cases = orderedIds.map(() => "WHEN ? THEN ?").join(" ");
+    const values = orderedIds.flatMap((id, sortOrder) => [id, sortOrder]);
+
+    await connection.query(
+      `UPDATE categories SET sort_order = CASE id ${cases} ELSE sort_order END WHERE restaurant_id = ?`,
+      [...values, restaurantId],
+    );
+    await connection.commit();
+    res.json({ success: true, category_ids: normalizedIds });
+  } catch (err) {
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error("Category reorder rollback error:", rollbackError);
+      }
+    }
+    console.error("Category reorder error:", err);
+    res.status(500).json({ error: "Server error" });
+  } finally {
+    if (connection) connection.release();
   }
 };
 
