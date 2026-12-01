@@ -1,6 +1,20 @@
 const { Telegraf, Markup } = require("telegraf");
 const db = require("../../config/db");
 const { broadcast } = require("../../common/realtime/sse");
+const { requireFeatureForUser } = require("../subscriptions/planAccess.service");
+
+async function telegramFeatureAccess(userId) {
+  const access = await requireFeatureForUser(userId, "telegram_bot");
+  return access.allowed;
+}
+
+async function hasTelegramFeatureForChat(chatId) {
+  const [rows] = await db.query(
+    "SELECT owner_id FROM restaurants WHERE telegram_chat_id = ? LIMIT 1",
+    [String(chatId)],
+  );
+  return rows.length ? telegramFeatureAccess(rows[0].owner_id) : false;
+}
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 let bot = null;
@@ -42,7 +56,7 @@ function getBot() {
 
     try {
       const [restaurants] = await db.query(
-        "SELECT id, name FROM restaurants WHERE telegram_link_code = ?",
+        "SELECT id, name, owner_id FROM restaurants WHERE telegram_link_code = ?",
         [code],
       );
 
@@ -53,6 +67,11 @@ function getBot() {
       }
 
       const restaurant = restaurants[0];
+      if (!(await telegramFeatureAccess(restaurant.owner_id))) {
+        return ctx.reply(
+          "Telegram Bot is available on the Standard plan. Please ask the restaurant owner to upgrade first.",
+        );
+      }
 
       // Check if this chat_id is already linked to another restaurant
       const [existing] = await db.query(
@@ -148,7 +167,7 @@ function getBot() {
       // Verify this user owns the restaurant for this order
       const chatId = String(ctx.chat.id);
       const [orders] = await db.query(
-        `SELECT o.id, o.status, r.name AS restaurant_name
+        `SELECT o.id, o.status, r.name AS restaurant_name, r.owner_id
          FROM orders o
          JOIN restaurants r ON r.id = o.restaurant_id
          WHERE o.id = ? AND r.telegram_chat_id = ?`,
@@ -157,6 +176,11 @@ function getBot() {
 
       if (!orders.length) {
         return ctx.answerCbQuery("❌ រកមិនឃើញកម្មង់នេះ");
+      }
+      if (!(await telegramFeatureAccess(orders[0].owner_id))) {
+        return ctx.answerCbQuery("Telegram Bot requires the Standard plan.", {
+          show_alert: true,
+        });
       }
 
       const order = orders[0];
@@ -230,7 +254,7 @@ function getBot() {
     try {
       // Find restaurant by chat_id
       const [restaurants] = await db.query(
-        "SELECT id, name FROM restaurants WHERE telegram_chat_id = ?",
+        "SELECT id, name, owner_id FROM restaurants WHERE telegram_chat_id = ?",
         [chatId],
       );
 
@@ -241,6 +265,11 @@ function getBot() {
       }
 
       const restaurant = restaurants[0];
+      if (!(await telegramFeatureAccess(restaurant.owner_id))) {
+        return ctx.reply(
+          "Telegram Bot is unavailable on the current plan. Please upgrade to Standard.",
+        );
+      }
 
       const [rows] = await db.query(
         "SELECT id, table_no, customer_name, items, total, status, note, created_at FROM orders WHERE restaurant_id = ? ORDER BY created_at DESC LIMIT 10",
@@ -305,7 +334,7 @@ function getBot() {
 
     try {
       const [restaurants] = await db.query(
-        "SELECT id, name FROM restaurants WHERE telegram_chat_id = ?",
+        "SELECT id, name, owner_id FROM restaurants WHERE telegram_chat_id = ?",
         [chatId],
       );
 
@@ -316,6 +345,11 @@ function getBot() {
       }
 
       const restaurantId = restaurants[0].id;
+      if (!(await telegramFeatureAccess(restaurants[0].owner_id))) {
+        return ctx.reply(
+          "Telegram Bot is unavailable on the current plan. Please upgrade to Standard.",
+        );
+      }
 
       // Today's stats
       const [[todayStats]] = await db.query(
@@ -463,6 +497,8 @@ async function sendOrderNotification(chatId, orderData) {
   if (!bot || !chatId) return false;
 
   try {
+    if (!(await hasTelegramFeatureForChat(chatId))) return false;
+
     const {
       orderId,
       restaurantName,
@@ -534,6 +570,7 @@ async function sendTableCallNotification(chatId, callData) {
   if (!bot || !chatId) return false;
 
   try {
+    if (!(await hasTelegramFeatureForChat(chatId))) return false;
     const { restaurantName, tableNo, type, message, isKhmer, createdAt } =
       callData;
 

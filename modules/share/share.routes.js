@@ -34,6 +34,18 @@ function digitsOnly(value) {
 async function findRestaurant(query) {
   let id = query.rid ? decryptRestaurantId(String(query.rid)) : null;
   if (!id) id = parseInt(digitsOnly(query.restaurant_id) || "0", 10) || null;
+  if (!id && query.slug) {
+    const slug = String(query.slug).trim();
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return null;
+    const [rows] = await db.query(
+      `SELECT id, name, logo_url, theme_color
+         FROM restaurants
+        WHERE slug = ? AND status = 'active'
+        LIMIT 1`,
+      [slug],
+    );
+    return rows.length ? rows[0] : null;
+  }
   if (!id) return null;
 
   const [rows] = await db.query(
@@ -55,6 +67,9 @@ router.get("/menu", async (req, res) => {
   const params = {
     rid: req.query.rid ? String(req.query.rid) : "",
     restaurant_id: digitsOnly(req.query.restaurant_id),
+    slug: /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(req.query.slug || "").trim())
+      ? String(req.query.slug).trim()
+      : "",
     table,
   };
   const spaUrl = buildSpaMenuUrl(origin, params);

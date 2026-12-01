@@ -1,4 +1,7 @@
 const db = require("../../config/db");
+const {
+  resolvePublicRestaurantId,
+} = require("../../common/utils/restaurantResolver");
 
 // Helper: fetch owner's restaurants so an owner can act on any of them
 async function getOwnerRestaurant(req, restaurantId) {
@@ -13,9 +16,9 @@ async function getOwnerRestaurant(req, restaurantId) {
 // GET /api/menus?restaurant_id=X
 exports.getAll = async (req, res) => {
   try {
-    const restaurantId = parseInt(req.query.restaurant_id || 0, 10);
+    const restaurantId = await resolvePublicRestaurantId(req, db);
     if (!restaurantId) {
-      return res.status(400).json({ error: "restaurant_id is required" });
+      return res.status(400).json({ error: "Valid restaurant identifier is required" });
     }
 
     const [rows] = await db.query(

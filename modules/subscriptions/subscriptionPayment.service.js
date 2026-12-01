@@ -11,8 +11,8 @@ const BAKONG_ACCOUNT = process.env.BAKONG_ACCOUNT_ID || "";
 
 function paymentStatus(subscription) {
   if (!subscription) return "NOT_FOUND";
-  if (subscription.status === "active") return "PAID";
-  if (subscription.status === "review") return "REVIEW";
+  if (subscription.status === "review" || subscription.payment_status === "review") return "REVIEW";
+  if (subscription.status === "active" || subscription.status === "scheduled") return "PAID";
   if (subscription.status === "cancelled") return "CANCELLED";
   if (subscription.status === "expired") return "EXPIRED";
   return "UNPAID";
@@ -47,10 +47,12 @@ const CHECK_ERRORS = {
 };
 
 async function deferNextCheck(subscriptionId, delayMs, errorCode) {
+  const nextCheckAt = new Date(Date.now() + delayMs);
   await db.query(
     "UPDATE subscriptions SET next_check_at = ?, last_check_error = ? WHERE id = ?",
-    [new Date(Date.now() + delayMs), errorCode, subscriptionId],
+    [nextCheckAt, errorCode, subscriptionId],
   );
+  return nextCheckAt.toISOString();
 }
 
 function deferredCheckError(subscription) {
@@ -60,6 +62,7 @@ function deferredCheckError(subscription) {
     status: "ERROR",
     code: subscription.last_check_error,
     retryable: details.retryable,
+    retryAt: subscription.next_check_at || null,
     error: details.error,
   };
 }
@@ -86,7 +89,7 @@ async function activateSubscription(subscriptionId, transactionHash) {
       await connection.rollback();
       return null;
     }
-    if (subscription.status === "active") {
+    if (subscription.status === "active" || subscription.status === "scheduled") {
       await connection.commit();
       return subscription;
     }
@@ -103,7 +106,7 @@ async function activateSubscription(subscriptionId, transactionHash) {
       await connection.rollback();
       await db.query(
         `UPDATE subscriptions
-         SET status = 'review', last_checked_at = NOW(),
+         SET status = 'review', payment_status = 'review', last_checked_at = NOW(),
              next_check_at = DATE_ADD(NOW(), INTERVAL 6 HOUR),
              last_check_error = 'invalid_plan'
          WHERE id = ? AND status IN ('pending', 'expired', 'cancelled', 'review') AND expires_at IS NULL`,
@@ -115,26 +118,33 @@ async function activateSubscription(subscriptionId, transactionHash) {
       return getSubscription(subscriptionId);
     }
     const [activeRows] = await connection.query(
-      `SELECT MAX(expires_at) AS active_until
+      `SELECT id, plan_id, status, expires_at
        FROM subscriptions
-       WHERE user_id = ? AND status = 'active' AND plan_id <> 'free'
-         AND expires_at IS NOT NULL AND expires_at > NOW()`,
+       WHERE user_id = ? AND status IN ('active', 'scheduled') AND plan_id <> 'free'
+         AND expires_at IS NOT NULL AND expires_at > NOW()
+       ORDER BY expires_at DESC, id DESC
+       FOR UPDATE`,
       [subscription.user_id],
     );
     const now = Date.now();
-    const currentEnd = activeRows[0]?.active_until
-      ? new Date(activeRows[0].active_until).getTime()
+    const currentEnd = activeRows[0]?.expires_at
+      ? new Date(activeRows[0].expires_at).getTime()
       : 0;
-    const startsAt = new Date(now);
+    const currentSubscription = activeRows.find((row) => row.status === "active");
+    const currentPlan = getPlan(currentSubscription?.plan_id);
+    const startsAtMs = Math.max(now, currentEnd);
+    const isDowngrade =
+      currentPlan && plan.rank < currentPlan.rank && currentEnd > now;
+    const startsAt = new Date(isDowngrade ? currentEnd : now);
     const expiresAt = new Date(
-      Math.max(now, currentEnd) + plan.periodDays * 24 * 60 * 60 * 1000,
+      startsAtMs + plan.periodDays * 24 * 60 * 60 * 1000,
     );
     await connection.query(
       `UPDATE subscriptions
-       SET status = 'active', starts_at = ?, expires_at = ?,
+       SET status = ?, payment_status = 'paid', starts_at = ?, expires_at = ?,
            bakong_transaction_hash = ?, last_checked_at = NOW()
        WHERE id = ?`,
-      [startsAt, expiresAt, transactionHash, subscriptionId],
+      [isDowngrade ? "scheduled" : "active", startsAt, expiresAt, transactionHash, subscriptionId],
     );
     const [updatedRows] = await connection.query(
       "SELECT * FROM subscriptions WHERE id = ?",
@@ -147,7 +157,7 @@ async function activateSubscription(subscriptionId, transactionHash) {
     if (error.code === "ER_DUP_ENTRY") {
       await db.query(
         `UPDATE subscriptions
-         SET status = 'review', last_checked_at = NOW(),
+         SET status = 'review', payment_status = 'review', last_checked_at = NOW(),
              next_check_at = DATE_ADD(NOW(), INTERVAL 6 HOUR),
              last_check_error = 'duplicate_transaction'
          WHERE id = ? AND status IN ('pending', 'expired', 'cancelled', 'review') AND expires_at IS NULL`,
@@ -250,10 +260,15 @@ async function reconcilePayment(subscriptionId) {
       };
     }
     if (providerStatus === 429) {
-      await deferNextCheck(subscriptionId, 24 * 60 * 60 * 1000, "BAKONG_DAILY_LIMIT_EXCEEDED");
+      const retryAt = await deferNextCheck(
+        subscriptionId,
+        24 * 60 * 60 * 1000,
+        "BAKONG_DAILY_LIMIT_EXCEEDED",
+      );
       return {
         status: "ERROR",
         code: "BAKONG_DAILY_LIMIT_EXCEEDED",
+        retryAt,
         ...CHECK_ERRORS.BAKONG_DAILY_LIMIT_EXCEEDED,
       };
     }
@@ -268,10 +283,15 @@ async function reconcilePayment(subscriptionId) {
   const providerResponse = response.data;
   const responseMessage = String(providerResponse?.responseMessage || "");
   if (/daily request limit\b.*\bexceeded/i.test(responseMessage)) {
-    await deferNextCheck(subscription.id, 24 * 60 * 60 * 1000, "BAKONG_DAILY_LIMIT_EXCEEDED");
+    const retryAt = await deferNextCheck(
+      subscription.id,
+      24 * 60 * 60 * 1000,
+      "BAKONG_DAILY_LIMIT_EXCEEDED",
+    );
     return {
       status: "ERROR",
       code: "BAKONG_DAILY_LIMIT_EXCEEDED",
+      retryAt,
       ...CHECK_ERRORS.BAKONG_DAILY_LIMIT_EXCEEDED,
     };
   }
@@ -305,7 +325,7 @@ async function reconcilePayment(subscriptionId) {
     if (!verification.valid) {
       await db.query(
         `UPDATE subscriptions
-         SET status = 'review', last_checked_at = NOW(),
+         SET status = 'review', payment_status = 'review', last_checked_at = NOW(),
              next_check_at = DATE_ADD(NOW(), INTERVAL 6 HOUR),
              last_check_error = ?
          WHERE id = ? AND status IN ('pending', 'expired', 'cancelled', 'review') AND expires_at IS NULL`,
@@ -334,7 +354,7 @@ async function reconcilePayment(subscriptionId) {
       Date.now() - createdAt >= PAYMENT_TTL_MS
     ) {
       await db.query(
-        "UPDATE subscriptions SET status = 'expired' WHERE id = ? AND status = 'pending'",
+        "UPDATE subscriptions SET status = 'expired', payment_status = 'failed' WHERE id = ? AND status = 'pending'",
         [subscription.id],
       );
     }

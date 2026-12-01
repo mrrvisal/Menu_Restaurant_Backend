@@ -9,10 +9,18 @@ const {
 const webpushSvc = require("../notifications/webpush.service");
 const { logActivity } = require("../../common/audit/audit");
 const salesReport = require("../../common/reports/salesReport");
+const {
+  assertResourceCapacity,
+  localizePlanError,
+  requireFeatureForUser,
+  sendPlanLimitError,
+} = require("../subscriptions/planAccess.service");
 
 // POST /api/orders - Place order (guest)
 exports.create = async (req, res) => {
   const { table_no, note, items, restaurant_id, customer_name } = req.body;
+  let connection;
+  let transactionStarted = false;
 
   if (!table_no || !String(table_no).trim()) {
     return res.status(400).json({ error: "Table number is required" });
@@ -34,7 +42,7 @@ exports.create = async (req, res) => {
 
   try {
     const [restaurants] = await db.query(
-      "SELECT id, name, telegram_chat_id, default_language, order_tracking FROM restaurants WHERE id = ?",
+      "SELECT id, owner_id, name, telegram_chat_id, default_language, order_tracking FROM restaurants WHERE id = ?",
       [restId],
     );
     if (!restaurants.length) {
@@ -88,13 +96,29 @@ exports.create = async (req, res) => {
     // Tracking token for the guest — only while the owner has guest
     // tracking ON (Settings → Orders). A null token travels back to the
     // client, which then never offers the /track link.
-    let trackToken = restaurant.order_tracking
+    let orderTrackingEnabled = false;
+    if (restaurant.order_tracking) {
+      const trackingAccess = await requireFeatureForUser(
+        restaurant.owner_id,
+        "order_tracking",
+      );
+      orderTrackingEnabled = trackingAccess.allowed;
+    }
+    let trackToken = orderTrackingEnabled
       ? crypto.randomBytes(16).toString("hex")
       : null;
     let orderResult;
 
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+    await assertResourceCapacity(connection, {
+      userId: restaurant.owner_id,
+      resource: "orders",
+    });
+
     try {
-      [orderResult] = await db.query(
+      [orderResult] = await connection.query(
         "INSERT INTO orders (restaurant_id, table_no, note, items, total, status, customer_name, track_token) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
         [
           restId,
@@ -110,7 +134,7 @@ exports.create = async (req, res) => {
       if (insertErr?.code === "ER_BAD_FIELD_ERROR") {
         // Fallback for legacy schema without track_token
         trackToken = null;
-        [orderResult] = await db.query(
+        [orderResult] = await connection.query(
           "INSERT INTO orders (restaurant_id, table_no, note, items, total, status, customer_name) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
           [
             restId,
@@ -125,6 +149,10 @@ exports.create = async (req, res) => {
         throw insertErr;
       }
     }
+    await connection.commit();
+    transactionStarted = false;
+    connection.release();
+    connection = null;
     const orderId = orderResult.insertId;
     const isKhmer = restaurant.default_language === "km";
 
@@ -192,8 +220,16 @@ exports.create = async (req, res) => {
       message: isKhmer ? "ការបញ្ជាទិញបានជោគជ័យ!" : "Order placed successfully!",
     });
   } catch (error) {
+    if (transactionStarted && connection) {
+      await connection.rollback();
+      transactionStarted = false;
+    }
+    if (sendPlanLimitError(res, error, req.get("accept-language"))) return;
     console.error("Order creation error:", error);
     res.status(500).json({ error: "Failed to place order" });
+  } finally {
+    if (transactionStarted && connection) await connection.rollback();
+    if (connection) connection.release();
   }
 };
 
@@ -227,6 +263,29 @@ exports.getAll = async (req, res) => {
     );
     res.json(rows);
   } catch (err) {
+    res.status(500).json({ error: "Server error" });
+  }
+};
+
+exports.getOne = async (req, res) => {
+  try {
+    let sql = `SELECT o.* FROM orders o
+      JOIN restaurants r ON r.id = o.restaurant_id
+      WHERE o.id = ?`;
+    const params = [req.params.id];
+    if (req.user.role !== "super_admin") {
+      sql += " AND r.owner_id = ?";
+      params.push(req.user.id);
+    }
+    if (req.query.restaurant_id) {
+      sql += " AND r.id = ?";
+      params.push(req.query.restaurant_id);
+    }
+    const [rows] = await db.query(sql, params);
+    if (!rows.length) return res.status(404).json({ error: "Order not found" });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error("Get order error:", err.message);
     res.status(500).json({ error: "Server error" });
   }
 };
@@ -650,16 +709,27 @@ exports.exportCsv = async (req, res) => {
 // GET /api/restaurants/:id - Public restaurant detail
 exports.getRestaurant = async (req, res) => {
   try {
+    const identifier = String(req.params.id).trim();
+    const numericId = /^\d+$/.test(identifier)
+      ? parseInt(identifier, 10)
+      : null;
+    if (!numericId && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(identifier)) {
+      return res.status(400).json({ error: "Invalid restaurant identifier" });
+    }
+
     // #4 (High) — the PUBLIC menu must never receive telegram_chat_id or
     // telegram_link_code: the link code lets anyone re-point the restaurant's
     // order notifications at their own Telegram chat.
+    const where = numericId ? "id = ?" : "slug = ?";
+    const param = numericId || identifier;
     const [rows] = await db.query(
       `SELECT id, name, logo_url AS logoUrl, default_language AS defaultLanguage,
+              slug,
               theme_color AS themeColor,
               currency, exchange_rate AS exchangeRate,
               call_button_enabled AS callButtonEnabled
-       FROM restaurants WHERE id = ? AND status = 'active'`,
-      [req.params.id],
+       FROM restaurants WHERE ${where} AND status = 'active'`,
+      [param],
     );
     if (!rows.length)
       return res.status(404).json({ error: "Restaurant not found" });
@@ -755,7 +825,7 @@ exports.track = async (req, res) => {
       `SELECT o.id, o.status, o.table_no, o.items, o.total, o.note, o.created_at,
               r.name AS restaurant_name, r.theme_color, r.logo_url,
               r.currency, r.exchange_rate AS exchangeRate,
-              r.order_tracking AS orderTracking
+              r.order_tracking AS orderTracking, r.owner_id
        FROM orders o
        JOIN restaurants r ON r.id = o.restaurant_id
        WHERE o.id = ? AND o.track_token = ?`,
@@ -766,6 +836,15 @@ exports.track = async (req, res) => {
     if (!rows.length || !rows[0].orderTracking)
       return res.status(404).json({ error: "Order not found" });
     const order = rows[0];
+    const trackingAccess = await requireFeatureForUser(
+      order.owner_id,
+      "order_tracking",
+    );
+    if (!trackingAccess.allowed) {
+      return res
+        .status(403)
+        .json(localizePlanError(trackingAccess.error, req.get("accept-language")));
+    }
 
     // SSE headers — sent before any data so EventSource can connect
     res.writeHead(200, {

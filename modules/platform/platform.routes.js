@@ -18,6 +18,7 @@ const webpushSvc = require("../notifications/webpush.service");
 const db = require("../../config/db");
 const { logActivity } = require("../../common/audit/audit");
 const { sendMail } = require("../../config/mailer");
+const { requirePlanFeature } = require("../subscriptions/planAccess.service");
 
 router.use(require("../auth/auth.routes"));
 router.use(require("../categories/categories.routes"));
@@ -44,35 +45,29 @@ router.get("/restaurants", async (req, res) => {
 });
 
 // ─── ORDER SSE STREAM (real-time new order alerts) ─────────
-router.get(
-  "/orders/stream",
-  (req, res, next) => {
-    // #11 — EventSource (native browser API) can't set headers, so the
-    // dashboard now passes a SHORT-LIVED (5 min) ?stream_token= minted by
-    // GET /api/auth/stream-token. The 24h access token in a URL is no
-    // longer accepted, so a leaked URL dies within minutes.
-    const streamToken = req.query.stream_token;
-    if (streamToken) {
-      try {
-        const decoded = jwt.verify(String(streamToken), JWT_SECRET);
-        if (decoded.typ !== "stream") throw new Error("wrong token type");
-        req.user = {
-          id: decoded.id,
-          email: decoded.email || null,
-          role: decoded.role,
-          sid: decoded.sid || null,
-        };
-      } catch (_) {
-        return res
-          .status(401)
-          .json({ error: "Invalid or expired stream token" });
-      }
-      return requireOwnerOrAdmin(req, res, next);
+const authenticateOrderStream = (req, res, next) => {
+  // EventSource cannot set headers, so browser clients use a short-lived
+  // stream token minted by GET /api/auth/stream-token.
+  const streamToken = req.query.stream_token;
+  if (streamToken) {
+    try {
+      const decoded = jwt.verify(String(streamToken), JWT_SECRET);
+      if (decoded.typ !== "stream") throw new Error("wrong token type");
+      req.user = {
+        id: decoded.id,
+        email: decoded.email || null,
+        role: decoded.role,
+        sid: decoded.sid || null,
+      };
+    } catch (_) {
+      return res.status(401).json({ error: "Invalid or expired stream token" });
     }
-    // Header-based Bearer auth still works (health probes, non-browser clients)
-    return auth(req, res, () => requireOwnerOrAdmin(req, res, next));
-  },
-  (req, res) => {
+    return requireOwnerOrAdmin(req, res, next);
+  }
+  return auth(req, res, () => requireOwnerOrAdmin(req, res, next));
+};
+
+const orderStreamHandler = (req, res) => {
     // Resolve the restaurant(s) to stream: the requested one when
     // restaurant_id is supplied (must be owned by the caller), otherwise EVERY
     // restaurant the account owns — so multi-restaurant owners never miss
@@ -135,7 +130,14 @@ router.get(
         console.error("SSE setup error:", err);
         res.status(500).json({ error: "Server error" });
       });
-  },
+};
+
+router.get("/orders/stream", authenticateOrderStream, orderStreamHandler);
+router.get(
+  "/kds/stream",
+  authenticateOrderStream,
+  requirePlanFeature("kitchen_display"),
+  orderStreamHandler,
 );
 
 // ─── ADMIN MANAGEMENT ROUTES (Super Admin only) ──────────
@@ -985,18 +987,39 @@ const {
   decryptRestaurantId,
 } = require("../../common/qr/qrWithLogo");
 
-router.get("/qr/table/:number", softAuth, async (req, res) => {
+router.get("/qr/table/:number", auth, async (req, res) => {
+  let restaurantId = null;
   try {
     const tableNumber = parseInt(req.params.number);
     if (!tableNumber || isNaN(tableNumber))
       return res.status(400).json({ error: "Invalid table number" });
 
-    let restaurantId = null;
-    if (req.query.restaurant_id)
-      restaurantId = parseInt(req.query.restaurant_id);
-    else if (req.user) {
+    const requestedRestaurantId = parseInt(req.query.restaurant_id || "0", 10);
+    if (requestedRestaurantId > 0) {
+      if (req.user.role === "super_admin") {
+        const [restaurant] = await db.query(
+          "SELECT id FROM restaurants WHERE id = ? LIMIT 1",
+          [requestedRestaurantId],
+        );
+        if (!restaurant.length) {
+          return res.status(404).json({ error: "Restaurant not found" });
+        }
+        restaurantId = restaurant[0].id;
+      } else {
+        const [owned] = await db.query(
+          "SELECT id FROM restaurants WHERE id = ? AND owner_id = ? LIMIT 1",
+          [requestedRestaurantId, req.user.id],
+        );
+        if (!owned.length) {
+          return res
+            .status(404)
+            .json({ error: "Restaurant not found or not owned by you" });
+        }
+        restaurantId = owned[0].id;
+      }
+    } else if (req.user.role !== "super_admin") {
       const [rows] = await db.query(
-        "SELECT id FROM restaurants WHERE owner_id = ?",
+        "SELECT id FROM restaurants WHERE owner_id = ? ORDER BY id ASC LIMIT 1",
         [req.user.id],
       );
       if (rows.length) restaurantId = rows[0].id;
@@ -1007,13 +1030,15 @@ router.get("/qr/table/:number", softAuth, async (req, res) => {
 
     // 🏪 Resolve the current restaurant logo FIRST (so cache is always fresh)
     let restaurantLogo = null;
+    let restaurantSlug = null;
     if (restaurantId) {
       const [restRows] = await db.query(
-        "SELECT logo_url FROM restaurants WHERE id = ?",
+        "SELECT logo_url, slug FROM restaurants WHERE id = ? LIMIT 1",
         [restaurantId],
       );
-      if (restRows.length && restRows[0].logo_url) {
-        restaurantLogo = restRows[0].logo_url;
+      if (restRows.length) {
+        restaurantLogo = restRows[0].logo_url || null;
+        restaurantSlug = restRows[0].slug || null;
       }
     }
 
@@ -1044,7 +1069,9 @@ router.get("/qr/table/:number", softAuth, async (req, res) => {
     }
 
     let qrUrl = `${frontendUrl}/menu?table=${tableNumber}`;
-    if (restaurantId) {
+    if (restaurantId && restaurantSlug) {
+      qrUrl = `${frontendUrl}/menu/${encodeURIComponent(restaurantSlug)}?table=${tableNumber}`;
+    } else if (restaurantId) {
       const encryptedToken = encryptRestaurantId(String(restaurantId));
       qrUrl += `&rid=${encodeURIComponent(encryptedToken)}`;
     }
@@ -1119,14 +1146,15 @@ router.get("/qr/table/:number", softAuth, async (req, res) => {
         const frontendUrl =
           process.env.FRONTEND_URL || `${req.protocol}://${req.get("host")}`;
         let qrUrl = `${frontendUrl}/menu?table=${tableNumber}`;
-        let restaurantId = req.query.restaurant_id || (req.user ? null : null);
-        if (req.user) {
+        if (restaurantId) {
           const [rows] = await db.query(
-            "SELECT id FROM restaurants WHERE owner_id = ?",
-            [req.user.id],
+            "SELECT slug FROM restaurants WHERE id = ? LIMIT 1",
+            [restaurantId],
           );
-          if (rows.length) {
-            restaurantId = rows[0].id;
+          const slug = rows[0]?.slug;
+          if (slug) {
+            qrUrl = `${frontendUrl}/menu/${encodeURIComponent(slug)}?table=${tableNumber}`;
+          } else {
             const encryptedToken = encryptRestaurantId(String(restaurantId));
             qrUrl += `&rid=${encodeURIComponent(encryptedToken)}`;
           }
@@ -1341,19 +1369,42 @@ router.get("/qr/decrypt", softAuth, (req, res) => {
 });
 
 // GET /api/restaurants/share-link/:id - Generate shareable link with encrypted token
-router.get("/restaurants/share-link/:id", softAuth, (req, res) => {
+router.get("/restaurants/share-link/:id", auth, async (req, res) => {
   try {
     const restaurantId = parseInt(req.params.id);
     if (isNaN(restaurantId)) {
       return res.status(400).json({ error: "Invalid restaurant ID" });
     }
 
+    if (req.user.role !== "super_admin") {
+      const [owned] = await db.query(
+        "SELECT id FROM restaurants WHERE id = ? AND owner_id = ? LIMIT 1",
+        [restaurantId, req.user.id],
+      );
+      if (!owned.length) {
+        return res
+          .status(404)
+          .json({ error: "Restaurant not found or not owned by you" });
+      }
+    }
+
+    const [restaurants] = await db.query(
+      "SELECT slug FROM restaurants WHERE id = ? LIMIT 1",
+      [restaurantId],
+    );
+    if (!restaurants.length) {
+      return res.status(404).json({ error: "Restaurant not found" });
+    }
+
     const encryptedToken = encryptRestaurantId(restaurantId);
     const frontendUrl =
       process.env.FRONTEND_URL || `${req.protocol}://${req.get("host")}`;
-    const shareLink = `${frontendUrl}/menu?rid=${encodeURIComponent(encryptedToken)}`;
+    const slug = restaurants[0].slug;
+    const shareLink = slug
+      ? `${frontendUrl}/menu/${encodeURIComponent(slug)}`
+      : `${frontendUrl}/menu?rid=${encodeURIComponent(encryptedToken)}`;
 
-    res.json({ shareLink, token: encryptedToken });
+    res.json({ shareLink, slug, token: encryptedToken });
   } catch (error) {
     res.status(500).json({ error: "Failed to generate share link" });
   }

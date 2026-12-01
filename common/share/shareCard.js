@@ -108,10 +108,12 @@ function resolveTargetOrigin(req, requested) {
 // Keeps the same query params the QR code / share link used, so the encrypted
 // `rid` token (or plain restaurant_id) and the table number survive the trip.
 function buildSpaMenuUrl(origin, params = {}) {
-  const base = `${String(origin).replace(/\/$/, "")}/menu`;
+  const base = params.slug
+    ? `${String(origin).replace(/\/$/, "")}/menu/${encodeURIComponent(params.slug)}`
+    : `${String(origin).replace(/\/$/, "")}/menu`;
   const search = new URLSearchParams();
   if (params.rid) search.set("rid", params.rid);
-  else if (params.restaurant_id)
+  else if (!params.slug && params.restaurant_id)
     search.set("restaurant_id", params.restaurant_id);
   if (params.table) search.set("table", params.table);
   const qs = search.toString();
@@ -124,6 +126,7 @@ function buildCardUrl(origin, params = {}) {
   const base = `${String(origin).replace(/\/$/, "")}/s/menu`;
   const search = new URLSearchParams();
   if (params.rid) search.set("rid", params.rid);
+  else if (params.slug) search.set("slug", params.slug);
   else if (params.restaurant_id)
     search.set("restaurant_id", params.restaurant_id);
   if (params.table) search.set("table", params.table);

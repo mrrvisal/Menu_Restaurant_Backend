@@ -37,7 +37,7 @@ setInterval(async () => {
   }
 }, CLEANUP_INTERVAL).unref();
 
-// Verify JWT token, attach user, and enforce active device session
+// Verify the JWT, refresh current account authorization, and enforce its device session
 async function auth(req, res, next) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Bearer ")) {
@@ -46,47 +46,9 @@ async function auth(req, res, next) {
 
   const token = header.split(" ")[1];
 
+  let decoded;
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = {
-      id: decoded.id,
-      email: decoded.email,
-      role: decoded.role,
-      sid: decoded.sid || null,
-    };
-
-    // Device session enforcement
-    if (decoded.sid) {
-      let rows = [];
-      try {
-        [rows] = await db.query(
-          "SELECT id, revoked FROM device_sessions WHERE session_token = ? LIMIT 1",
-          [decoded.sid],
-        );
-      } catch (_) {
-        rows = [];
-      }
-
-      if (rows.length && rows[0].revoked) {
-        return res.status(401).json({
-          error: "This device has been signed out by the account owner",
-          code: "device_revoked",
-        });
-      }
-
-      // Throttled heartbeat (fire-and-forget)
-      const now = Date.now();
-      const last = activityThrottle.get(decoded.sid) || 0;
-      if (now - last > 60 * 1000) {
-        activityThrottle.set(decoded.sid, now);
-        db.query(
-          "UPDATE device_sessions SET last_active_at = NOW() WHERE session_token = ?",
-          [decoded.sid],
-        ).catch(() => {});
-      }
-    }
-
-    next();
+    decoded = jwt.verify(token, JWT_SECRET);
   } catch (err) {
     if (err && err.name === "TokenExpiredError") {
       return res.status(401).json({
@@ -100,6 +62,71 @@ async function auth(req, res, next) {
       code: "token_invalid",
     });
   }
+
+  let users;
+  try {
+    [users] = await db.query(
+      "SELECT role, status, email_verified_at FROM users WHERE id = ? LIMIT 1",
+      [decoded.id],
+    );
+  } catch (err) {
+    console.error("Authentication user lookup failed:", err.message);
+    return res
+      .status(500)
+      .json({ error: "Authentication service unavailable" });
+  }
+
+  const user = users[0];
+  if (
+    !user ||
+    user.status === "suspended" ||
+    (user.status === "inactive" && !user.email_verified_at)
+  ) {
+    return res.status(401).json({
+      error: "Invalid or expired token",
+      code: "token_invalid",
+    });
+  }
+
+  req.user = {
+    id: decoded.id,
+    email: decoded.email,
+    role: user.role,
+    sid: decoded.sid || null,
+  };
+
+  // Device session enforcement
+  if (decoded.sid) {
+    let rows = [];
+    try {
+      [rows] = await db.query(
+        "SELECT id, revoked FROM device_sessions WHERE session_token = ? LIMIT 1",
+        [decoded.sid],
+      );
+    } catch (_) {
+      rows = [];
+    }
+
+    if (rows.length && rows[0].revoked) {
+      return res.status(401).json({
+        error: "This device has been signed out by the account owner",
+        code: "device_revoked",
+      });
+    }
+
+    // Throttled heartbeat (fire-and-forget)
+    const now = Date.now();
+    const last = activityThrottle.get(decoded.sid) || 0;
+    if (now - last > 60 * 1000) {
+      activityThrottle.set(decoded.sid, now);
+      db.query(
+        "UPDATE device_sessions SET last_active_at = NOW() WHERE session_token = ?",
+        [decoded.sid],
+      ).catch(() => {});
+    }
+  }
+
+  next();
 }
 
 // Optional auth: attach user if token exists, continue if not

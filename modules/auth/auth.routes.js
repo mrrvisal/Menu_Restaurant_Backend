@@ -1,5 +1,6 @@
 const express = require("express");
 const auth = require("../../common/middleware/auth").auth;
+const { requirePlanFeature } = require("../subscriptions/planAccess.service");
 const upload = require("../../common/middleware/imageUpload");
 const controller = require("./auth.controller");
 
@@ -24,7 +25,12 @@ router.get("/auth/me", auth, controller.me);
 // #11 — 5-minute SSE-only token (replaces ?token=<24h access token>)
 router.get("/auth/stream-token", auth, controller.streamToken);
 router.patch("/auth/account", auth, controller.updateAccount);
-router.get("/auth/link-code", auth, controller.getLinkCode);
+router.get(
+  "/auth/link-code",
+  auth,
+  requirePlanFeature("telegram_bot"),
+  controller.getLinkCode,
+);
 router.patch("/auth/unlink-telegram", auth, controller.unlinkTelegram);
 router.patch("/auth/language", auth, controller.updateLanguage);
 router.patch(

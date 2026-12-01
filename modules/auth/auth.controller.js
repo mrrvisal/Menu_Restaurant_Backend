@@ -7,9 +7,18 @@ const { sendMail } = require("../../config/mailer");
 const { validatePassword } = require("../../common/security/passwordPolicy");
 const { logActivity } = require("../../common/audit/audit");
 const {
+  assertResourceCapacity,
+  localizePlanError,
+  requireFeatureForUser,
+  sendPlanLimitError,
+} = require("../subscriptions/planAccess.service");
+const {
   extractDeviceInfo,
   lookupIpLocation,
 } = require("../../common/security/deviceInfo");
+const {
+  generateUniqueRestaurantSlug,
+} = require("../../common/utils/restaurantSlug");
 
 // C-3: JWT_SECRET validated at boot — no `|| "secret"` fallback
 const { JWT_SECRET } = require("../../common/config/secrets");
@@ -24,6 +33,23 @@ const JWT_REFRESH_TTL = process.env.JWT_REFRESH_TTL || "30d";
 // password (Google-only / force-reset) — bcrypt.compare always runs (#14).
 const DUMMY_BCRYPT_HASH =
   "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+
+async function ensureNameBasedRestaurantSlugs(restaurants) {
+  for (const restaurant of restaurants) {
+    if (!restaurant.slug || /^restaurant-\d+$/.test(restaurant.slug)) {
+      const slug = await generateUniqueRestaurantSlug(
+        db,
+        restaurant.name,
+        restaurant.id,
+      );
+      await db.query("UPDATE restaurants SET slug = ? WHERE id = ?", [
+        slug,
+        restaurant.id,
+      ]);
+      restaurant.slug = slug;
+    }
+  }
+}
 
 // Helper: generate unique 6-char link code for Telegram
 async function generateLinkCode() {
@@ -412,7 +438,7 @@ async function attemptLogin(
 
   // Fetch ALL restaurants owned by this account
   const [restaurants] = await db.query(
-    `SELECT id, name, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
+    `SELECT id, name, slug, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
             telegram_link_code AS telegramLinkCode, default_language AS defaultLanguage,
             theme_color AS themeColor,
             sidebar_position AS sidebarPosition,
@@ -423,6 +449,7 @@ async function attemptLogin(
      FROM restaurants WHERE owner_id = ? ORDER BY id ASC`,
     [user.id],
   );
+  await ensureNameBasedRestaurantSlugs(restaurants);
 
   const method = requireSuperAdmin ? "super_admin_login" : "email";
   const sid = await upsertDeviceSession(req, user, method);
@@ -825,7 +852,7 @@ exports.me = async (req, res) => {
 
     // Fetch ALL restaurants owned by this account
     const [restaurants] = await db.query(
-      `SELECT id, name, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
+      `SELECT id, name, slug, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
               telegram_link_code AS telegramLinkCode, default_language AS defaultLanguage,
               theme_color AS themeColor,
               sidebar_position AS sidebarPosition,
@@ -836,6 +863,7 @@ exports.me = async (req, res) => {
        FROM restaurants WHERE owner_id = ? ORDER BY id ASC`,
       [req.user.id],
     );
+    await ensureNameBasedRestaurantSlugs(restaurants);
 
     res.json({
       user: {
@@ -1014,6 +1042,9 @@ exports.updateAccount = async (req, res) => {
 exports.createRestaurant = async (req, res) => {
   const { name } = req.body;
   let logoUrl = null;
+  let logoFileId = null;
+  let connection;
+  let transactionStarted = false;
 
   if (!name || !name.trim())
     return res.status(400).json({ error: "Restaurant name is required" });
@@ -1031,20 +1062,31 @@ exports.createRestaurant = async (req, res) => {
         useUniqueFileName: true,
       });
       logoUrl = uploadResult.url;
+      logoFileId = uploadResult.fileId;
     } catch (uploadErr) {
       console.error("Logo upload error:", uploadErr.message);
     }
   }
 
   try {
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+    await assertResourceCapacity(connection, {
+      userId: req.user.id,
+      resource: "restaurants",
+    });
+
     // ─── Duplicate guard: one account cannot own two restaurants with the
     // same name (case-insensitive — utf8mb4_unicode_ci compares "My Cafe"
     // and "my cafe" as equal, matching the UNIQUE(owner_id, name) index).
-    const [dupRows] = await db.query(
+    const [dupRows] = await connection.query(
       "SELECT id FROM restaurants WHERE owner_id = ? AND name = ? LIMIT 1",
       [req.user.id, name.trim()],
     );
     if (dupRows.length) {
+      await connection.rollback();
+      transactionStarted = false;
       return res.status(409).json({
         error: `You already have a restaurant named "${name.trim()}"`,
         code: "DUPLICATE_RESTAURANT",
@@ -1052,27 +1094,31 @@ exports.createRestaurant = async (req, res) => {
     }
 
     const linkCode = await generateLinkCode();
+    const slug = await generateUniqueRestaurantSlug(connection, name.trim());
 
-    const [restaurantResult] = await db.query(
+    const [restaurantResult] = await connection.query(
       `INSERT INTO restaurants
-         (owner_id, name, logo_url, telegram_link_code, default_language, theme_color, call_button_enabled)
-       VALUES (?, ?, ?, ?, 'km', '#0f766e', 0)`,
-      [req.user.id, name.trim(), logoUrl, linkCode],
+         (owner_id, name, slug, logo_url, telegram_link_code, default_language, theme_color, call_button_enabled)
+       VALUES (?, ?, ?, ?, ?, 'km', '#0f766e', 0)`,
+      [req.user.id, name.trim(), slug, logoUrl, linkCode],
     );
     const restaurantId = restaurantResult.insertId;
 
     // Create a default menu + default category so the restaurant is immediately usable
-    const [menuResult] = await db.query(
+    const [menuResult] = await connection.query(
       "INSERT INTO menus (restaurant_id, name, sort_order) VALUES (?, 'Default Menu', 0)",
       [restaurantId],
     );
-    await db.query(
+    await connection.query(
       "INSERT INTO categories (restaurant_id, menu_id, name) VALUES (?, ?, 'ម្ហូបទូទៅ')",
       [restaurantId, menuResult.insertId],
     );
+    await connection.commit();
+    transactionStarted = false;
+    logoFileId = null;
 
     const [row] = await db.query(
-      `SELECT id, name, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
+      `SELECT id, name, slug, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
               telegram_link_code AS telegramLinkCode, default_language AS defaultLanguage,
               theme_color AS themeColor,
               sidebar_position AS sidebarPosition,
@@ -1085,6 +1131,18 @@ exports.createRestaurant = async (req, res) => {
     );
     res.status(201).json({ restaurant: row[0] });
   } catch (err) {
+    if (transactionStarted && connection) {
+      await connection.rollback();
+      transactionStarted = false;
+    }
+    if (logoFileId) {
+      try {
+        await imagekit.deleteFile(logoFileId);
+      } catch (cleanupError) {
+        console.warn("Restaurant logo cleanup failed:", cleanupError.message);
+      }
+    }
+    if (sendPlanLimitError(res, err, req.get("accept-language"))) return;
     // Race safety: the UNIQUE(owner_id, name) index is the final authority.
     if (err.code === "ER_DUP_ENTRY") {
       return res.status(409).json({
@@ -1094,6 +1152,9 @@ exports.createRestaurant = async (req, res) => {
     }
     console.error("Create restaurant error:", err);
     res.status(500).json({ error: "Server error: " + err.message });
+  } finally {
+    if (transactionStarted && connection) await connection.rollback();
+    if (connection) connection.release();
   }
 };
 
@@ -1271,7 +1332,7 @@ exports.updateRestaurant = async (req, res) => {
 
     // Fetch updated restaurant
     const [rows] = await db.query(
-      `SELECT id, name, logo_url, telegram_chat_id, telegram_link_code, default_language, theme_color, sidebar_position, order_tracking, call_button_enabled
+      `SELECT id, name, slug, logo_url, telegram_chat_id, telegram_link_code, default_language, theme_color, sidebar_position, order_tracking, call_button_enabled
        FROM restaurants WHERE id = ?`,
       [restaurantId],
     );
@@ -1368,6 +1429,14 @@ exports.updateOrderTracking = async (req, res) => {
     return res.status(400).json({ error: "Invalid order tracking value" });
 
   try {
+    if (orderTracking) {
+      const access = await requireFeatureForUser(req.user.id, "order_tracking");
+      if (!access.allowed) {
+        return res
+          .status(403)
+          .json(localizePlanError(access.error, req.get("accept-language")));
+      }
+    }
     const restaurantId = await resolveOwnerRestaurant(req);
     if (!restaurantId)
       return res.status(404).json({ error: "Restaurant not found" });
@@ -1580,7 +1649,7 @@ exports.googleLogin = async (req, res) => {
 
     // Fetch ALL restaurants owned by this account (same shape as /auth/login)
     const [restaurants] = await db.query(
-      `SELECT id, name, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
+      `SELECT id, name, slug, logo_url AS logoUrl, telegram_chat_id AS telegramChatId,
               telegram_link_code AS telegramLinkCode, default_language AS defaultLanguage,
               theme_color AS themeColor,
               sidebar_position AS sidebarPosition,
@@ -1591,6 +1660,7 @@ exports.googleLogin = async (req, res) => {
        FROM restaurants WHERE owner_id = ? ORDER BY id ASC`,
       [user.id],
     );
+    await ensureNameBasedRestaurantSlugs(restaurants);
 
     const sid = await upsertDeviceSession(req, user, "google");
     const token = generateToken(user, sid);

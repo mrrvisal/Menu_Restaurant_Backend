@@ -1,20 +1,17 @@
 const db = require("../../config/db");
 const imagekit = require("../../config/imagekit");
+const {
+  assertResourceCapacity,
+  lockUser,
+  sendPlanLimitError,
+} = require("../subscriptions/planAccess.service");
+const {
+  resolvePublicRestaurantId,
+} = require("../../common/utils/restaurantResolver");
 
 // Helper: resolve restaurant ID for public or authenticated requests
 async function getRestaurantId(req) {
-  if (req.query.restaurant_id) {
-    const id = parseInt(req.query.restaurant_id, 10);
-    return Number.isFinite(id) && id > 0 ? id : null;
-  }
-  if (req.user) {
-    const [rows] = await db.query(
-      "SELECT id FROM restaurants WHERE owner_id = ? ORDER BY id ASC LIMIT 1",
-      [req.user.id],
-    );
-    if (rows.length) return rows[0].id;
-  }
-  return null;
+  return resolvePublicRestaurantId(req, db);
 }
 
 async function deleteFromImageKit(fileId) {
@@ -83,10 +80,20 @@ exports.getAll = async (req, res) => {
 // GET /api/foods/:id
 exports.getOne = async (req, res) => {
   try {
-    const [rows] = await db.query("SELECT * FROM foods WHERE id = ?", [
-      req.params.id,
-    ]);
-    if (!rows.length) return res.status(404).json({ error: "Not found" });
+    const [rows] = await db.query(
+      `SELECT f.id, f.restaurant_id, f.name, f.price, f.category,
+              f.sort_order, f.img, f.status, c.name AS category_name
+         FROM foods f
+         JOIN restaurants r ON r.id = f.restaurant_id
+         LEFT JOIN categories c ON c.id = f.category
+        WHERE f.id = ?
+          AND r.status = 'active'
+          AND f.status <> 'unavailable'
+        LIMIT 1`,
+      [req.params.id],
+    );
+    if (!rows.length)
+      return res.status(404).json({ error: "Food not found" });
     res.json(rows[0]);
   } catch (err) {
     res.status(500).json({ error: "Server error" });
@@ -95,6 +102,9 @@ exports.getOne = async (req, res) => {
 
 // POST /api/foods
 exports.create = async (req, res) => {
+  let connection;
+  let transactionStarted = false;
+  let uploadedImageFileId = null;
   try {
     const { name, price, category, status } = req.body;
     if (!name || !price || !category)
@@ -136,12 +146,6 @@ exports.create = async (req, res) => {
       menuId = defMenu.length ? defMenu[0].id : null;
     }
 
-    const [position] = await db.query(
-      `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order
-       FROM foods WHERE restaurant_id = ? AND menu_id <=> ?`,
-      [restaurantId, menuId],
-    );
-
     let img = null,
       imgFileId = null;
     if (req.file) {
@@ -156,6 +160,7 @@ exports.create = async (req, res) => {
         });
         img = uploadResult.url;
         imgFileId = uploadResult.fileId;
+        uploadedImageFileId = uploadResult.fileId;
       } catch (uploadErr) {
         console.error("Food image upload failed:", uploadErr.message); // detail stays server-side (#12)
         return res
@@ -164,7 +169,20 @@ exports.create = async (req, res) => {
       }
     }
 
-    const [result] = await db.query(
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+    await assertResourceCapacity(connection, {
+      userId: req.user.id,
+      resource: "products",
+      restaurantId,
+    });
+    const [position] = await connection.query(
+      `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order
+       FROM foods WHERE restaurant_id = ? AND menu_id <=> ?`,
+      [restaurantId, menuId],
+    );
+    const [result] = await connection.query(
       "INSERT INTO foods (restaurant_id, menu_id, name, price, category, img, img_file_id, status, sort_order) VALUES (?,?,?,?,?,?,?,?,?)",
       [
         restaurantId,
@@ -178,13 +196,26 @@ exports.create = async (req, res) => {
         position[0].next_order,
       ],
     );
+    await connection.commit();
+    transactionStarted = false;
+    uploadedImageFileId = null;
 
     const [newRow] = await db.query("SELECT * FROM foods WHERE id = ?", [
       result.insertId,
     ]);
     res.status(201).json(newRow[0]);
   } catch (err) {
+    if (transactionStarted && connection) {
+      await connection.rollback();
+      transactionStarted = false;
+    }
+    if (uploadedImageFileId) await deleteFromImageKit(uploadedImageFileId);
+    if (sendPlanLimitError(res, err, req.get("accept-language"))) return;
+    console.error("Food creation failed:", err.message);
     res.status(500).json({ error: "Server error" }); // #12 — no internals to clients
+  } finally {
+    if (transactionStarted && connection) await connection.rollback();
+    if (connection) connection.release();
   }
 };
 
@@ -423,6 +454,8 @@ exports.bulkRemove = async (req, res) => {
 // Copy or move selected foods between restaurants. Category names are matched
 // in the destination menu, so moving keeps the same category when it exists.
 exports.bulkTransfer = async (req, res) => {
+  let connection;
+  let transactionStarted = false;
   try {
     const ids = [...new Set((req.body.ids || []).map(Number).filter(Number.isInteger))];
     const action = req.body.action;
@@ -431,14 +464,23 @@ exports.bulkTransfer = async (req, res) => {
       return res.status(400).json({ error: "ids, action, and restaurant_id are required" });
     }
 
-    const [destRestaurants] = await db.query(
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+    await lockUser(connection, req.user.id);
+
+    const [destRestaurants] = await connection.query(
       "SELECT id FROM restaurants WHERE id = ? AND owner_id = ?",
       [targetRestaurantId, req.user.id],
     );
-    if (!destRestaurants.length) return res.status(404).json({ error: "Destination restaurant not found" });
+    if (!destRestaurants.length) {
+      await connection.rollback();
+      transactionStarted = false;
+      return res.status(404).json({ error: "Destination restaurant not found" });
+    }
 
     const foodPlaceholders = ids.map(() => "?").join(",");
-    const [sourceFoods] = await db.query(
+    const [sourceFoods] = await connection.query(
       `SELECT f.*, c.name AS category_name
        FROM foods f
        JOIN restaurants r ON r.id = f.restaurant_id
@@ -446,62 +488,124 @@ exports.bulkTransfer = async (req, res) => {
        WHERE f.id IN (${foodPlaceholders}) AND r.owner_id = ?`,
       [...ids, req.user.id],
     );
-    if (!sourceFoods.length) return res.status(404).json({ error: "No selected foods found" });
+    if (!sourceFoods.length) {
+      await connection.rollback();
+      transactionStarted = false;
+      return res.status(404).json({ error: "No selected foods found" });
+    }
 
     let targetMenuId = Number(req.body.menu_id) || null;
     if (targetMenuId) {
-      const [menus] = await db.query(
+      const [menus] = await connection.query(
         "SELECT id FROM menus WHERE id = ? AND restaurant_id = ?",
         [targetMenuId, targetRestaurantId],
       );
-      if (!menus.length) return res.status(404).json({ error: "Destination menu not found" });
+      if (!menus.length) {
+        await connection.rollback();
+        transactionStarted = false;
+        return res.status(404).json({ error: "Destination menu not found" });
+      }
     } else {
-      const [defaultMenu] = await db.query(
+      const [defaultMenu] = await connection.query(
         "SELECT id FROM menus WHERE restaurant_id = ? ORDER BY id ASC LIMIT 1",
         [targetRestaurantId],
       );
       targetMenuId = defaultMenu.length ? defaultMenu[0].id : null;
     }
 
+    const categoryNames = new Map();
+    for (const food of sourceFoods) {
+      const name = String(food.category_name || "").trim();
+      if (name) categoryNames.set(name.toLocaleLowerCase(), name);
+    }
+    const [existingCategories] = await connection.query(
+      "SELECT name FROM categories WHERE restaurant_id = ? AND menu_id <=> ?",
+      [targetRestaurantId, targetMenuId],
+    );
+    const existingCategoryNames = new Set(
+      existingCategories.map((category) => String(category.name || "").trim().toLocaleLowerCase()),
+    );
+    const missingCategoryNames = [...categoryNames.entries()]
+      .filter(([key]) => !existingCategoryNames.has(key))
+      .map(([, name]) => name);
+    const additionalFoods =
+      action === "copy"
+        ? sourceFoods.length
+        : sourceFoods.filter((food) => Number(food.restaurant_id) !== targetRestaurantId).length;
+
+    if (missingCategoryNames.length) {
+      await assertResourceCapacity(connection, {
+        userId: req.user.id,
+        resource: "categories",
+        restaurantId: targetRestaurantId,
+        additional: missingCategoryNames.length,
+      });
+    }
+    if (additionalFoods) {
+      await assertResourceCapacity(connection, {
+        userId: req.user.id,
+        resource: "products",
+        restaurantId: targetRestaurantId,
+        additional: additionalFoods,
+      });
+    }
+
+    const categoryIds = new Map();
     async function destinationCategory(categoryName) {
       if (!categoryName) return null;
-      const [existing] = await db.query(
+      const key = String(categoryName).trim().toLocaleLowerCase();
+      if (categoryIds.has(key)) return categoryIds.get(key);
+      const [existing] = await connection.query(
         "SELECT id FROM categories WHERE restaurant_id = ? AND menu_id <=> ? AND LOWER(name) = LOWER(?) ORDER BY id ASC LIMIT 1",
         [targetRestaurantId, targetMenuId, categoryName],
       );
-      if (existing.length) return existing[0].id;
-      const [created] = await db.query(
-        "INSERT INTO categories (restaurant_id, menu_id, name) VALUES (?, ?, ?)",
+      if (existing.length) {
+        categoryIds.set(key, existing[0].id);
+        return existing[0].id;
+      }
+      const [created] = await connection.query(
+        "INSERT INTO categories (restaurant_id, menu_id, name, sort_order) VALUES (?, ?, ?, 0)",
         [targetRestaurantId, targetMenuId, categoryName],
       );
+      categoryIds.set(key, created.insertId);
       return created.insertId;
     }
 
     const copied = [];
     for (const food of sourceFoods) {
       const categoryId = await destinationCategory(food.category_name);
-      const [position] = await db.query(
+      const [position] = await connection.query(
         `SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order
          FROM foods WHERE restaurant_id = ? AND menu_id <=> ?`,
         [targetRestaurantId, targetMenuId],
       );
       if (action === "copy") {
-        const [result] = await db.query(
+        const [result] = await connection.query(
           "INSERT INTO foods (restaurant_id, menu_id, name, price, category, img, img_file_id, status, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
           [targetRestaurantId, targetMenuId, food.name, food.price, categoryId, food.img, food.img_file_id, food.status || "available", position[0].next_order],
         );
         copied.push(result.insertId);
       } else {
-        await db.query(
+        await connection.query(
           "UPDATE foods SET restaurant_id = ?, menu_id = ?, category = ?, sort_order = ? WHERE id = ?",
           [targetRestaurantId, targetMenuId, categoryId, position[0].next_order, food.id],
         );
       }
     }
 
+    await connection.commit();
+    transactionStarted = false;
     res.json({ action, transferred: sourceFoods.length, ids: copied });
   } catch (err) {
+    if (transactionStarted && connection) {
+      await connection.rollback();
+      transactionStarted = false;
+    }
+    if (sendPlanLimitError(res, err, req.get("accept-language"))) return;
     console.error("Bulk food transfer failed:", err.message);
     res.status(500).json({ error: "Server error" });
+  } finally {
+    if (transactionStarted && connection) await connection.rollback();
+    if (connection) connection.release();
   }
 };

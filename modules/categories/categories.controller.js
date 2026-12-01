@@ -1,19 +1,15 @@
 const db = require("../../config/db");
+const {
+  assertResourceCapacity,
+  sendPlanLimitError,
+} = require("../subscriptions/planAccess.service");
+const {
+  resolvePublicRestaurantId,
+} = require("../../common/utils/restaurantResolver");
 
 // Helper: resolve restaurant ID for public or authenticated requests
 async function getRestaurantId(req) {
-  if (req.query.restaurant_id) {
-    const id = parseInt(req.query.restaurant_id, 10);
-    return Number.isFinite(id) && id > 0 ? id : null;
-  }
-  if (req.user) {
-    const [rows] = await db.query(
-      "SELECT id FROM restaurants WHERE owner_id = ? ORDER BY id ASC LIMIT 1",
-      [req.user.id],
-    );
-    if (rows.length) return rows[0].id;
-  }
-  return null;
+  return resolvePublicRestaurantId(req, db);
 }
 
 // GET /api/categories?restaurant_id=X&menu_id=Y
@@ -70,6 +66,8 @@ exports.getAll = async (req, res) => {
 
 // POST /api/categories
 exports.create = async (req, res) => {
+  let connection;
+  let transactionStarted = false;
   try {
     const name = req.body.name || req.body.label_km;
     let menuId = req.body.menu_id || null;
@@ -126,24 +124,38 @@ exports.create = async (req, res) => {
     // Block duplicate category names within the same restaurant + menu.
     // `<=>` is MySQL's NULL-safe equality (menu_id may be NULL). The table's
     // utf8mb4_unicode_ci collation makes this case/spacing-insensitive too.
-    const [dup] = await db.query(
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+    transactionStarted = true;
+    await assertResourceCapacity(connection, {
+      userId: req.user.id,
+      resource: "categories",
+      restaurantId,
+    });
+
+    const [dup] = await connection.query(
       "SELECT id FROM categories WHERE restaurant_id = ? AND name = ? AND menu_id <=> ? LIMIT 1",
       [restaurantId, String(name).trim(), menuId],
     );
-    if (dup.length)
+    if (dup.length) {
+      await connection.rollback();
+      transactionStarted = false;
       return res.status(409).json({
         error: "You already have a category with this name",
         code: "DUPLICATE_CATEGORY",
       });
+    }
 
-    const [position] = await db.query(
+    const [position] = await connection.query(
       "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM categories WHERE restaurant_id = ?",
       [restaurantId],
     );
-    const [result] = await db.query(
+    const [result] = await connection.query(
       "INSERT INTO categories (restaurant_id, menu_id, name, sort_order) VALUES (?, ?, ?, ?)",
       [restaurantId, menuId, name, position[0].next_order],
     );
+    await connection.commit();
+    transactionStarted = false;
 
     const [newCat] = await db.query("SELECT * FROM categories WHERE id = ?", [
       result.insertId,
@@ -159,8 +171,12 @@ exports.create = async (req, res) => {
       name: newCat[0].name,
     });
   } catch (err) {
+    if (sendPlanLimitError(res, err, req.get("accept-language"))) return;
     console.error(err);
     res.status(500).json({ error: "Server error" });
+  } finally {
+    if (transactionStarted && connection) await connection.rollback();
+    if (connection) connection.release();
   }
 };
 
@@ -256,34 +272,26 @@ exports.reorder = async (req, res) => {
     }
 
     const [categories] = await connection.query(
-      "SELECT id, menu_id FROM categories WHERE restaurant_id = ? ORDER BY sort_order ASC, id ASC FOR UPDATE",
-      [restaurantId],
-    );
-    const menuCategories = categories.filter(
-      (category) =>
-        (category.menu_id === null ? null : Number(category.menu_id)) === menuId,
+      "SELECT id FROM categories WHERE restaurant_id = ? AND menu_id <=> ? ORDER BY sort_order ASC, id ASC FOR UPDATE",
+      [restaurantId, menuId],
     );
     const requestedIds = new Set(normalizedIds);
     if (
-      menuCategories.length !== normalizedIds.length ||
-      menuCategories.some((category) => !requestedIds.has(Number(category.id)))
+      categories.length !== normalizedIds.length ||
+      categories.some((category) => !requestedIds.has(Number(category.id)))
     ) {
       await connection.rollback();
       return res.status(400).json({ error: "Category list has changed" });
     }
 
-    let nextRequestedId = 0;
-    const orderedIds = categories.map((category) =>
-      (category.menu_id === null ? null : Number(category.menu_id)) === menuId
-        ? normalizedIds[nextRequestedId++]
-        : Number(category.id),
-    );
-    const cases = orderedIds.map(() => "WHEN ? THEN ?").join(" ");
-    const values = orderedIds.flatMap((id, sortOrder) => [id, sortOrder]);
+    const cases = normalizedIds.map(() => "WHEN ? THEN ?").join(" ");
+    const values = normalizedIds.flatMap((id, sortOrder) => [id, sortOrder]);
 
     await connection.query(
-      `UPDATE categories SET sort_order = CASE id ${cases} ELSE sort_order END WHERE restaurant_id = ?`,
-      [...values, restaurantId],
+      `UPDATE categories
+       SET sort_order = CASE id ${cases} ELSE sort_order END
+       WHERE restaurant_id = ? AND menu_id <=> ?`,
+      [...values, restaurantId, menuId],
     );
     await connection.commit();
     res.json({ success: true, category_ids: normalizedIds });

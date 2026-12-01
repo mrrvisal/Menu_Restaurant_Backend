@@ -5,6 +5,20 @@ const PLANS = [
     price: 0,
     currency: "USD",
     periodDays: 0,
+    rank: 0,
+    limits: {
+      restaurants: 1,
+      productsPerRestaurant: 10,
+      categoriesPerRestaurant: 2,
+      ordersPerMonth: 10,
+    },
+    capabilities: {
+      online_ordering: true,
+      analytics: false,
+      order_tracking: false,
+      kitchen_display: false,
+      telegram_bot: false,
+    },
     features: [
       "1 restaurant",
       "10 products",
@@ -19,7 +33,20 @@ const PLANS = [
     price: 0.01,
     currency: "USD",
     periodDays: 30,
-    // price: 2.99,
+    rank: 1,
+    limits: {
+      restaurants: 3,
+      productsPerRestaurant: 30,
+      categoriesPerRestaurant: 5,
+      ordersPerMonth: 300,
+    },
+    capabilities: {
+      online_ordering: true,
+      analytics: true,
+      order_tracking: true,
+      kitchen_display: false,
+      telegram_bot: false,
+    },
     features: [
       "Up to 3 restaurants",
       "30 products/restaurant",
@@ -36,7 +63,20 @@ const PLANS = [
     price: 0.02,
     currency: "USD",
     periodDays: 30,
-    // price: 4.99,
+    rank: 2,
+    limits: {
+      restaurants: null,
+      productsPerRestaurant: null,
+      categoriesPerRestaurant: null,
+      ordersPerMonth: null,
+    },
+    capabilities: {
+      online_ordering: true,
+      analytics: true,
+      order_tracking: true,
+      kitchen_display: true,
+      telegram_bot: true,
+    },
     recommended: true,
     features: [
       "Unlimited restaurants",
@@ -56,4 +96,12 @@ function getPlan(id) {
   return PLANS.find((plan) => plan.id === id);
 }
 
-module.exports = { PLANS, getPlan };
+function getNextPlan(planId, resource, requestedUsage = 0) {
+  const currentPlan = getPlan(planId) || getPlan("free");
+  return PLANS.filter((plan) => plan.rank > currentPlan.rank).find((plan) => {
+    const limit = plan.limits[resource];
+    return limit === null || limit >= requestedUsage;
+  });
+}
+
+module.exports = { PLANS, getPlan, getNextPlan };
