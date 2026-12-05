@@ -8,7 +8,10 @@ async function reconcileSubscriptionLifecycle() {
   await db.query(
     `UPDATE subscriptions
      SET status = 'expired',
-         payment_status = CASE WHEN payment_status = 'paid' THEN 'paid' ELSE 'failed' END
+         payment_status = CASE
+           WHEN payment_status IN ('paid', 'not_required') THEN payment_status
+           ELSE 'failed'
+         END
      WHERE (status IN ('active', 'scheduled') AND expires_at IS NOT NULL AND expires_at <= NOW())
         OR (status = 'pending' AND created_at <= DATE_SUB(NOW(), INTERVAL 3 MINUTE))`,
   );

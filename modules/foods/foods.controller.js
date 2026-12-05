@@ -328,10 +328,15 @@ exports.reorder = async (req, res) => {
     connection = await db.getConnection();
     await connection.beginTransaction();
 
-    const [owned] = await connection.query(
-      "SELECT id FROM restaurants WHERE id = ? AND owner_id = ? FOR UPDATE",
-      [restaurantId, req.user.id],
-    );
+    const [owned] = req.user.role === "super_admin"
+      ? await connection.query(
+          "SELECT id FROM restaurants WHERE id = ? FOR UPDATE",
+          [restaurantId],
+        )
+      : await connection.query(
+          "SELECT id FROM restaurants WHERE id = ? AND owner_id = ? FOR UPDATE",
+          [restaurantId, req.user.id],
+        );
     if (!owned.length) {
       await connection.rollback();
       return res.status(404).json({ error: "Restaurant not found or not owned by you" });

@@ -19,6 +19,9 @@ const db = require("../../config/db");
 const { logActivity } = require("../../common/audit/audit");
 const { sendMail } = require("../../config/mailer");
 const { requirePlanFeature } = require("../subscriptions/planAccess.service");
+const { getPlan } = require("../subscriptions/subscriptions.plans");
+const { grantPaidPlan } = require("../subscriptions/adminPlanGrant.service");
+const { activateSubscription } = require("../subscriptions/subscriptionPayment.service");
 
 router.use(require("../auth/auth.routes"));
 router.use(require("../categories/categories.routes"));
@@ -29,6 +32,7 @@ router.use(require("../calls/calls.routes"));
 router.use(require("../designs/designs.routes"));
 router.use(require("../telegram/telegram.routes"));
 router.use(require("../subscriptions/subscriptions.routes"));
+router.use(require("../support/support.routes"));
 
 
 // ─── PUBLIC ROUTES ─────────────────────────────────────────
@@ -501,7 +505,19 @@ router.get("/admin/users", auth, requireSuperAdmin, async (req, res) => {
     const [rows] = await db.query(
       `SELECT u.id, u.email, u.full_name, u.role, u.status,
               u.email_verified_at, u.last_login_at, u.created_at,
-              GROUP_CONCAT(DISTINCT r.name ORDER BY r.name SEPARATOR ', ') AS restaurant_name
+              GROUP_CONCAT(DISTINCT r.name ORDER BY r.name SEPARATOR ', ') AS restaurant_name,
+              (SELECT s.plan_id FROM subscriptions s
+               WHERE s.user_id = u.id AND s.plan_id <> 'free'
+                 AND s.status IN ('active', 'scheduled')
+                 AND (s.starts_at IS NULL OR s.starts_at <= NOW())
+                 AND (s.expires_at IS NULL OR s.expires_at > NOW())
+               ORDER BY s.starts_at DESC, s.id DESC LIMIT 1) AS subscription_plan_id,
+              (SELECT s.expires_at FROM subscriptions s
+               WHERE s.user_id = u.id AND s.plan_id <> 'free'
+                 AND s.status IN ('active', 'scheduled')
+                 AND (s.starts_at IS NULL OR s.starts_at <= NOW())
+                 AND (s.expires_at IS NULL OR s.expires_at > NOW())
+               ORDER BY s.starts_at DESC, s.id DESC LIMIT 1) AS subscription_expires_at
        FROM users u
        LEFT JOIN restaurants r ON r.owner_id = u.id
        GROUP BY u.id
@@ -513,6 +529,190 @@ router.get("/admin/users", auth, requireSuperAdmin, async (req, res) => {
     res.status(500).json({ error: "Server error" });
   }
 });
+
+router.post(
+  "/admin/users/:id/plan",
+  auth,
+  requireSuperAdmin,
+  async (req, res) => {
+    const userId = Number(req.params.id);
+    if (!Number.isSafeInteger(userId) || userId < 1) {
+      return res.status(400).json({ error: "Invalid user ID" });
+    }
+
+    const plan = getPlan(req.body?.planId);
+    if (!plan || plan.id === "free" || !plan.periodDays) {
+      return res.status(400).json({ error: "Choose a valid paid plan" });
+    }
+
+    try {
+      const subscription = await grantPaidPlan(userId, plan);
+      logActivity({
+        userId: req.user.id,
+        action: "subscription_admin_grant",
+        description: `Granted ${plan.id} plan to user #${userId} for ${plan.periodDays} days`,
+        ipAddress: req.ip,
+      });
+      return res.status(201).json({
+        success: true,
+        subscription: {
+          id: subscription.id,
+          planId: subscription.plan_id,
+          status: subscription.status,
+          paymentStatus: subscription.payment_status,
+          startsAt: subscription.starts_at,
+          expiresAt: subscription.expires_at,
+        },
+      });
+    } catch (err) {
+      if (err.code === "USER_NOT_FOUND") {
+        return res.status(404).json({ error: err.message });
+      }
+      if (err.code === "NOT_AN_OWNER") {
+        return res.status(400).json({ error: err.message });
+      }
+      if (err.code === "UNRESOLVED_PAYMENT") {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
+      console.error("Admin plan grant error:", err);
+      return res.status(500).json({ error: "Could not grant the paid plan" });
+    }
+  },
+);
+
+router.get(
+  "/admin/users/:id/payments",
+  auth,
+  requireSuperAdmin,
+  async (req, res) => {
+    const userId = Number(req.params.id);
+    if (!Number.isSafeInteger(userId) || userId < 1) {
+      return res.status(400).json({ error: "Invalid user ID" });
+    }
+
+    try {
+      const [users] = await db.query(
+        "SELECT role FROM users WHERE id = ? LIMIT 1",
+        [userId],
+      );
+      if (!users.length) return res.status(404).json({ error: "User not found" });
+      if (users[0].role !== "owner") {
+        return res.status(400).json({ error: "Payment history is only available for owner accounts" });
+      }
+
+      const [rows] = await db.query(
+        `SELECT id, plan_id, status, payment_status, amount, currency,
+                created_at, starts_at, expires_at
+         FROM subscriptions
+         WHERE user_id = ? AND plan_id <> 'free'
+         ORDER BY id DESC LIMIT 10`,
+        [userId],
+      );
+      return res.json(rows.map((row) => ({
+        id: row.id,
+        planId: row.plan_id,
+        status: row.status,
+        paymentStatus: row.payment_status,
+        amount: row.amount,
+        currency: row.currency,
+        createdAt: row.created_at,
+        startsAt: row.starts_at,
+        expiresAt: row.expires_at,
+      })));
+    } catch (err) {
+      console.error("Admin payment history fetch error:", err);
+      return res.status(500).json({ error: "Could not load payment history" });
+    }
+  },
+);
+
+router.post(
+  "/admin/users/:id/payments/:paymentId/approve",
+  auth,
+  requireSuperAdmin,
+  async (req, res) => {
+    const userId = Number(req.params.id);
+    const paymentId = Number(req.params.paymentId);
+    if (
+      !Number.isSafeInteger(userId) ||
+      userId < 1 ||
+      !Number.isSafeInteger(paymentId) ||
+      paymentId < 1
+    ) {
+      return res.status(400).json({ error: "Invalid payment or user ID" });
+    }
+
+    try {
+      const [rows] = await db.query(
+        `SELECT s.id, s.user_id, s.plan_id, s.status, s.payment_status,
+                s.amount, s.currency, s.expires_at, u.role
+         FROM subscriptions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.id = ? AND s.user_id = ? AND s.plan_id <> 'free'
+         LIMIT 1`,
+        [paymentId, userId],
+      );
+      const payment = rows[0];
+      if (!payment) return res.status(404).json({ error: "Payment not found" });
+      if (payment.role !== "owner") {
+        return res.status(400).json({ error: "Only owner payments can be approved" });
+      }
+
+      const approvableStatuses = ["pending", "failed", "review"];
+      const approvableSubscriptionStates = ["pending", "expired", "cancelled", "review"];
+      if (
+        !approvableStatuses.includes(payment.payment_status) ||
+        !approvableSubscriptionStates.includes(payment.status) ||
+        payment.expires_at
+      ) {
+        return res.status(409).json({
+          code: "PAYMENT_NOT_APPROVABLE",
+          error: "This payment is no longer awaiting approval",
+        });
+      }
+      const plan = getPlan(payment.plan_id);
+      if (!plan?.periodDays) {
+        return res.status(409).json({
+          code: "INVALID_PLAN",
+          error: "This payment does not have a valid paid plan",
+        });
+      }
+
+      const subscription = await activateSubscription(paymentId, null);
+      if (
+        !subscription ||
+        subscription.payment_status !== "paid" ||
+        !["active", "scheduled"].includes(subscription.status)
+      ) {
+        return res.status(409).json({
+          code: "PAYMENT_NOT_APPROVABLE",
+          error: "The payment could not be approved",
+        });
+      }
+
+      logActivity({
+        userId: req.user.id,
+        action: "subscription_payment_manual_approval",
+        description: `Manually confirmed payment #${paymentId} for user #${userId}: ${payment.amount} ${payment.currency} (${payment.plan_id})`,
+        ipAddress: req.ip,
+      });
+      return res.json({
+        success: true,
+        subscription: {
+          id: subscription.id,
+          planId: subscription.plan_id,
+          status: subscription.status,
+          paymentStatus: subscription.payment_status,
+          startsAt: subscription.starts_at,
+          expiresAt: subscription.expires_at,
+        },
+      });
+    } catch (err) {
+      console.error("Admin payment approval error:", err);
+      return res.status(500).json({ error: "Could not approve the payment" });
+    }
+  },
+);
 
 router.patch(
   "/admin/users/:id/status",
@@ -858,6 +1058,9 @@ router.get("/admin/stats", auth, requireSuperAdmin, async (req, res) => {
     const [[{ revenue }]] = await db.query(
       "SELECT COALESCE(SUM(total), 0) AS revenue FROM orders",
     );
+    const [[{ orderSales }]] = await db.query(
+      "SELECT COALESCE(SUM(total), 0) AS orderSales FROM orders WHERE status <> 'cancelled'",
+    );
     const [[{ unverifiedUsers }]] = await db.query(
       "SELECT COUNT(*) AS unverifiedUsers FROM users WHERE email_verified_at IS NULL",
     );
@@ -871,11 +1074,121 @@ router.get("/admin/stats", auth, requireSuperAdmin, async (req, res) => {
       totalFoods,
       todayOrders,
       revenue,
+      orderSales,
       unverifiedUsers,
       pendingOrders,
     });
   } catch (err) {
     res.status(500).json({ error: "Server error" });
+  }
+});
+
+router.get("/admin/health", auth, requireSuperAdmin, async (_req, res) => {
+  const startedAt = Date.now();
+  let database = { status: "healthy", latencyMs: null };
+  try {
+    await db.query("SELECT 1");
+    database.latencyMs = Date.now() - startedAt;
+  } catch (err) {
+    console.error("Admin health database check failed:", err);
+    database = { status: "unavailable", latencyMs: Date.now() - startedAt };
+  }
+
+  const healthy = database.status === "healthy";
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? "healthy" : "degraded",
+    uptimeSeconds: Math.floor(process.uptime()),
+    checkedAt: new Date().toISOString(),
+    checks: {
+      api: { status: "healthy" },
+      database,
+      email: { status: process.env.BREVO_API_KEY ? "configured" : "not_configured" },
+      telegram: { status: process.env.TELEGRAM_BOT_TOKEN ? "configured" : "not_configured" },
+    },
+  });
+});
+
+router.get("/admin/billing", auth, requireSuperAdmin, async (req, res) => {
+  const pendingPaymentCondition = `
+    s.plan_id <> 'free'
+    AND s.expires_at IS NULL
+    AND s.payment_status IN ('pending', 'failed', 'review')
+    AND s.status IN ('pending', 'expired', 'cancelled', 'review')
+    AND u.role = 'owner'`;
+  try {
+    const [
+      [paidThisMonth],
+      [[{ pendingPaymentCount }]],
+      [[{ expiringSubscriptionCount }]],
+      [pendingPayments],
+      [expiringSubscriptions],
+    ] = await Promise.all([
+      db.query(
+        `SELECT s.currency, COALESCE(SUM(s.amount), 0) AS total
+         FROM subscriptions s
+         WHERE s.payment_status = 'paid' AND s.amount > 0
+           AND s.created_at >= DATE_FORMAT(NOW(), '%Y-%m-01')
+         GROUP BY s.currency
+         ORDER BY s.currency`,
+      ),
+      db.query(
+        `SELECT COUNT(*) AS pendingPaymentCount
+         FROM subscriptions s
+         JOIN users u ON u.id = s.user_id
+         WHERE ${pendingPaymentCondition}`,
+      ),
+      db.query(
+        `SELECT COUNT(*) AS expiringSubscriptionCount
+         FROM subscriptions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.plan_id <> 'free'
+           AND s.status IN ('active', 'scheduled')
+           AND s.expires_at > NOW()
+           AND s.expires_at <= DATE_ADD(NOW(), INTERVAL 30 DAY)
+           AND u.role = 'owner'`,
+      ),
+      db.query(
+        `SELECT s.id, s.user_id AS userId, u.full_name AS fullName,
+                u.email, u.status AS userStatus, s.plan_id AS planId,
+                s.status, s.payment_status AS paymentStatus, s.amount,
+                s.currency, s.created_at AS createdAt
+         FROM subscriptions s
+         JOIN users u ON u.id = s.user_id
+         WHERE ${pendingPaymentCondition}
+         ORDER BY CASE s.payment_status
+                    WHEN 'review' THEN 0
+                    WHEN 'failed' THEN 1
+                    ELSE 2
+                  END,
+                  s.created_at ASC
+         LIMIT 100`,
+      ),
+      db.query(
+        `SELECT s.id, s.user_id AS userId, u.full_name AS fullName,
+                u.email, u.status AS userStatus, s.plan_id AS planId,
+                s.status, s.expires_at AS expiresAt
+         FROM subscriptions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.plan_id <> 'free'
+           AND s.status IN ('active', 'scheduled')
+           AND s.expires_at > NOW()
+           AND s.expires_at <= DATE_ADD(NOW(), INTERVAL 30 DAY)
+           AND u.role = 'owner'
+         ORDER BY s.expires_at ASC
+         LIMIT 100`,
+      ),
+    ]);
+
+    res.json({
+      paidThisMonth,
+      pendingPaymentCount,
+      expiringSubscriptionCount,
+      pendingPayments,
+      expiringSubscriptions,
+    });
+  } catch (err) {
+    console.error("Admin billing overview error:", err);
+    res.status(500).json({ error: "Could not load billing overview" });
   }
 });
 

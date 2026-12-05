@@ -420,6 +420,7 @@ async function reconcilePendingPayments() {
 }
 
 module.exports = {
+  activateSubscription,
   paymentStatus,
   reconcilePayment,
   reconcilePendingPayments,
